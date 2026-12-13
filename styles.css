@@ -502,6 +502,16 @@ html[data-theme="dark"] .platform-tab:hover { background: rgba(255, 255, 255, .0
   padding: 2px 9px; border-radius: 999px;
 }
 .source-pill.is-live { color: var(--green); background: var(--green-soft); border-color: rgba(47, 125, 84, .22); }
+.cache-pill {
+  font-size: 10.5px; font-weight: 650; color: var(--muted);
+  background: var(--card-2); border: 1px dashed var(--line-strong);
+  padding: 2px 9px; border-radius: 999px; cursor: help;
+}
+.unknown-pill {
+  font-size: 10.5px; font-weight: 700; color: var(--orange-ink);
+  background: var(--orange-soft); border: 1px solid rgba(232, 93, 31, .22);
+  padding: 2px 9px; border-radius: 999px; cursor: help;
+}
 .results-tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .select-shell { position: relative; display: inline-flex; }
 .select-shell select {
@@ -520,6 +530,19 @@ html[data-theme="dark"] .platform-tab:hover { background: rgba(255, 255, 255, .0
 .min-btn { padding: 5px 8px; border-radius: 8px; font-size: 11px; font-weight: 650; color: var(--muted); white-space: nowrap; }
 .min-btn:hover { color: var(--ink); }
 .min-btn.is-active { background: var(--brown); color: #f8f1e4; }
+.small-toggle {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 7px 10px; border-radius: 10px;
+  background: var(--card); border: 1px dashed var(--line-strong);
+  font-size: 11px; font-weight: 650; color: var(--muted);
+  white-space: nowrap; transition: background .15s, border-color .15s, color .15s;
+}
+.small-toggle:hover { color: var(--ink); border-color: var(--orange); }
+.small-toggle[aria-pressed="true"] {
+  background: var(--orange-soft); border-style: solid; border-color: rgba(232, 93, 31, .4);
+  color: var(--orange-ink); font-weight: 750;
+}
+.small-toggle[aria-pressed="true"]::before { content: "✓"; font-size: 10px; }
 .btn-quiet {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 7px 11px; border-radius: 10px;
@@ -564,6 +587,12 @@ html[data-theme="dark"] .platform-tab:hover { background: rgba(255, 255, 255, .0
   animation: spin .8s linear infinite;
 }
 .loading-head .btn-quiet { margin-left: auto; flex: none; }
+.loading-note {
+  margin-top: 10px; padding: 7px 10px;
+  font-size: 10.5px; color: var(--muted); line-height: 1.5;
+  background: var(--card-2); border: 1px dashed var(--line-strong); border-radius: 10px;
+}
+.loading-note b { color: var(--ink-soft); font-weight: 700; }
 .skeleton-table { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
 .skeleton-table div {
   height: 44px; border-radius: 10px;
@@ -707,6 +736,8 @@ html[data-theme="dark"] .platform-tab:hover { background: rgba(255, 255, 255, .0
 .record-list li { border-bottom: 1px solid var(--line); }
 .record-list li:last-child { border-bottom: 0; }
 .history-item { display: flex; align-items: center; gap: 10px; padding: 9px 0; }
+.history-item[data-hist="run"] { cursor: pointer; border-radius: 10px; transition: background .12s; }
+.history-item[data-hist="run"]:hover { background: var(--card-2); }
 .plat-chip {
   width: 26px; height: 26px; border-radius: 8px; flex: none;
   display: grid; place-items: center; background: var(--cream-2); color: var(--ink-soft);
@@ -911,11 +942,13 @@ html[data-theme="dark"] .platform-tab:hover { background: rgba(255, 255, 255, .0
   .usage-rows { grid-template-columns: 1fr 1fr; }
   .results-head { align-items: flex-start; }
   .results-tools { width: 100%; }
-  .results-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
-  .select-shell { width: 100%; grid-column: 1; grid-row: 1; }
+  .results-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
+  .select-shell { width: 100%; grid-column: 1 / -1; grid-row: 1; }
   .select-shell select { width: 100%; }
-  .results-tools .btn-quiet { grid-column: 2; grid-row: 1; justify-self: end; }
-  .min-ratio { grid-column: 1 / -1; grid-row: 2; width: 100%; justify-content: space-between; }
+  .small-toggle { grid-column: 1; grid-row: 2; justify-self: start; }
+  .results-tools .share-btn { grid-column: 2; grid-row: 2; justify-self: end; }
+  .results-tools .csv-btn { grid-column: 3; grid-row: 2; justify-self: end; }
+  .min-ratio { grid-column: 1 / -1; grid-row: 3; width: 100%; justify-content: space-between; }
   .ref-card .act-btn { width: 34px; height: 34px; }
   .ref-card .act-btn svg { width: 16px; height: 16px; }
   .results-foot { text-align: left; }

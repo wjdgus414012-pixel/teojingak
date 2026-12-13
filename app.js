@@ -12,7 +12,8 @@
     prefs: "teojingak.prefs",
     theme: "teojingak.theme",
     history: "teojingak.history",
-    archive: "teojingak.archive"
+    archive: "teojingak.archive",
+    lastResult: "teojingak.lastResult"
   };
 
   const PLATFORMS = {
@@ -89,6 +90,13 @@
   const RUN_TIMEOUT_SEC = 180;
   /* 조회수가 이보다 적으면 만뷰당 댓글은 소표본으로 보고 강조하지 않는다. */
   const SMALL_SAMPLE_VIEWS = 3000;
+  /* 팔로워 보강은 조회수 높은 순 상위 N명까지만 (뒤쪽 고조회수 영상이 조용히 빠지지 않게) */
+  const ENRICH_MAX = 12;
+  /* 마지막 실제 검색 결과 localStorage 보관 한도 */
+  const CACHE_MAX_ITEMS = 200;
+  /* 조건 공유 URL 파라미터 (API 키는 절대 넣지 않는다) */
+  const URL_KEYS = ["tab", "mode", "q", "days", "limit", "region"];
+  const SHARE_URL_DEFAULT = "https://teojingak.vercel.app/";
 
   /* ============================================================
      유틸
@@ -325,6 +333,7 @@
     limit: 20,
     sort: "ratio",
     minRatio: 0,
+    excludeSmall: false,
     enrich: true
   };
 
@@ -336,12 +345,14 @@
     limit: [10, 20, 30, 50].includes(savedPrefs.limit) ? savedPrefs.limit : defaults.limit,
     sort: ["ratio", "views", "commentRate", "likes", "recent"].includes(savedPrefs.sort) ? savedPrefs.sort : defaults.sort,
     minRatio: [0, 3, 5, 10, 20, 50].includes(Number(savedPrefs.minRatio)) ? Number(savedPrefs.minRatio) : 0,
+    excludeSmall: savedPrefs.excludeSmall === true,
     enrich: savedPrefs.enrich !== false,
     mode: "",
     keywords: [],
     results: [],
     view: [],
     source: null,
+    cached: false,
     loading: false,
     lastMeta: null,
     abort: null,
@@ -353,7 +364,7 @@
     ls.set(STORE.prefs, {
       platform: state.platform, mode: state.mode, region: state.region,
       days: state.days, limit: state.limit, sort: state.sort,
-      minRatio: state.minRatio, enrich: state.enrich
+      minRatio: state.minRatio, excludeSmall: state.excludeSmall, enrich: state.enrich
     });
   }
 
@@ -374,9 +385,12 @@
       "creditMeta", "creditRefresh", "creditGauge", "statusBanner", "statusTitle",
       "statusText", "statusAction", "statusClose", "resultsSection", "resultCount",
       "sourcePill", "sortSelect", "minRatioGroup", "csvBtn", "emptyState",
+      "cachePill", "unknownRatioPill", "smallSampleToggle", "shareBtn",
       "emptyDemoBtn", "loadingPanel", "loadingTitle", "loadingText", "cancelBtn",
+      "cancelNote",
       "tableWrap", "resultsTable", "resultsBody", "resultsCards", "resultsFoot",
       "filterEmpty", "filterEmptyCount", "resetFilterBtn",
+      "filterEmptyTitle", "filterEmptyRatio", "filterEmptySmall", "filterEmptyCountSmall",
       "historyList", "historyEmpty", "historyCount", "clearHistory",
       "archiveList", "archiveEmpty", "archiveCount", "archiveCsvBtn", "clearArchive",
       "keyModal", "keyForm", "apiKeyInput", "keyToggleReveal", "keyTestBtn",
@@ -496,6 +510,10 @@
     setActive(el.periodGroup, ".seg-btn", "data-days", state.days);
     setActive(el.limitGroup, ".seg-btn", "data-limit", state.limit);
     setActive(el.minRatioGroup, ".min-btn", "data-min", state.minRatio);
+    if (el.smallSampleToggle) {
+      el.smallSampleToggle.setAttribute("aria-pressed", String(!!state.excludeSmall));
+      el.smallSampleToggle.classList.toggle("is-on", !!state.excludeSmall);
+    }
     if (el.sortSelect) el.sortSelect.value = state.sort;
     if (el.enrichToggle) el.enrichToggle.checked = !!state.enrich;
     if (el.threadsActorInput) el.threadsActorInput.value = ls.get(STORE.threadsActor, "") || "";
@@ -564,24 +582,25 @@
       .filter(Boolean);
   }
 
-  function normalizeKeywordToken(piece) {
+  function normalizeKeywordToken(piece, modeOverride) {
+    const mode = modeOverride || state.mode;
     const s = String(piece || "").trim();
     if (!s) return "";
-    if (state.mode === "hashtag") {
+    if (mode === "hashtag") {
       // 앞 # 과 내부 공백만 정리해 하나의 태그로 다룬다.
       return s.replace(/[#＃]/g, " ").replace(/\s+/g, "");
     }
-    if (isAccountMode()) {
+    if (mode === "account" || mode === "channel") {
       // 계정은 쉼표/줄바꿈 단위로 @ 만 제거한다. (공백이 남으면 인라인 경고로 안내)
       return s.replace(/^[@＠]+/, "").trim();
     }
     return s.replace(/^[#@＠]+/, "").replace(/\s+/g, " ").trim();
   }
 
-  function parseKeywords(raw) {
+  function parseKeywords(raw, modeOverride) {
     const out = [];
     splitKeywordInput(raw).forEach((piece) => {
-      const v = normalizeKeywordToken(piece);
+      const v = normalizeKeywordToken(piece, modeOverride);
       if (!v) return;
       const key = v.toLowerCase();
       if (!out.some((o) => o.toLowerCase() === key)) out.push(v);
@@ -678,7 +697,7 @@
     const kwCount = form.keywords.length;
     const maxItems = form.limit * kwCount;
     const enrichCount = form.platform === "reels" && form.mode !== "account" && form.enrich
-      ? Math.min(12, maxItems) : 0;
+      ? Math.min(ENRICH_MAX, maxItems) : 0;
     const enrichCost = enrichCount * 0.0015;
     const total = maxItems * price + enrichCost;
     return { actor, price, kwCount, maxItems, enrichCount, enrichCost, total };
@@ -730,6 +749,161 @@
     if (form.platform === "reels" && form.mode !== "account" && form.enrich) label += " + 팔로워 확인";
     el.actorLabel.textContent = label;
     el.actorLabel.title = label;
+  }
+
+  /* ============================================================
+     마지막 검색 결과 캐시 · 조건 공유 URL
+     ============================================================ */
+  function conditionOf(form) {
+    return {
+      platform: form.platform,
+      mode: form.mode,
+      region: form.region || "all",
+      days: Number(form.days),
+      limit: Number(form.limit),
+      keywords: (form.keywords || []).slice(),
+      enrich: form.enrich !== false
+    };
+  }
+
+  function sameConditions(a, b) {
+    if (!a || !b) return false;
+    if (a.platform !== b.platform || a.mode !== b.mode) return false;
+    if (Number(a.days) !== Number(b.days) || Number(a.limit) !== Number(b.limit)) return false;
+    if ((a.region || "all") !== (b.region || "all")) return false;
+    const key = (c) => (c.keywords || []).map((k) => String(k).toLowerCase()).join("|");
+    return key(a) === key(b);
+  }
+
+  /* 실제 검색 결과만 저장한다. 예시·번짐 방지로 isDemo 항목은 거부한다. */
+  function saveLastResult(form, items) {
+    if (!items || !items.length) return;
+    const meta = state.lastMeta || {};
+    const ok = ls.set(STORE.lastResult, {
+      v: 1,
+      at: new Date().toISOString(),
+      actor: meta.actor || "",
+      form: conditionOf(form),
+      items: items.slice(0, CACHE_MAX_ITEMS)
+    });
+    // 저장 공간을 넘기면 오래된 캐시를 버려 새 결과가 묻히지 않게 한다.
+    if (!ok) ls.del(STORE.lastResult);
+  }
+
+  function readLastResult() {
+    const raw = ls.get(STORE.lastResult, null);
+    if (!raw || raw.v !== 1 || !raw.form || !Array.isArray(raw.items) || !raw.items.length) return null;
+    if (!PLATFORMS[raw.form.platform]) return null;
+    const items = raw.items
+      .filter((it) => it && !it.isDemo && !it.demo)
+      .map((it) => finishItem(Object.assign({}, it)))
+      .filter(Boolean);
+    if (!items.length) return null;
+    return { at: raw.at || null, actor: raw.actor || "", form: raw.form, items: items };
+  }
+
+  /* 상태·폼을 한 번에 조건에 맞춘다 (유료 호출은 하지 않는다). */
+  function applyConditions(form) {
+    const p = PLATFORMS[form.platform] ? form.platform : defaults.platform;
+    state.platform = p;
+    state.mode = (MODES[p] || []).some((m) => m.id === form.mode) ? form.mode : DEFAULT_MODE[p];
+    state.region = ["all", "kr", "global"].includes(form.region) ? form.region : "all";
+    state.days = [7, 30, 90, 0].includes(Number(form.days)) ? Number(form.days) : defaults.days;
+    state.limit = [10, 20, 30, 50].includes(Number(form.limit)) ? Number(form.limit) : defaults.limit;
+    state.enrich = form.enrich !== false;
+    state.keywords = (form.keywords || []).slice(0, 5);
+    if (el.keywords) el.keywords.value = state.keywords.join(", ");
+    $$("#presetRow .preset-chip").forEach((b) => b.classList.remove("is-active"));
+    renderModes();
+    syncControls();
+    updateKeywordMeta();
+    updateEstimate();
+  }
+
+  /* 검색 시작 지점으로 안내만 한다 (검색 버튼을 누르는 건 사용자 몫). */
+  function focusSearchStart() {
+    const target = el.keywords || el.searchBtn;
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > window.innerHeight) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    if (el.keywords) {
+      try { el.keywords.focus({ preventScroll: true }); } catch (e) { el.keywords.focus(); }
+      const end = el.keywords.value.length;
+      try { el.keywords.setSelectionRange(end, end); } catch (e) { /* noop */ }
+    }
+  }
+
+  function shareUrl() {
+    const keywords = el.keywords ? parseKeywords(el.keywords.value) : state.keywords;
+    const params = new URLSearchParams();
+    params.set("tab", state.platform);
+    params.set("mode", state.mode);
+    params.set("q", keywords.join(","));
+    params.set("days", String(state.days));
+    params.set("limit", String(state.limit));
+    params.set("region", state.region);
+    let base = SHARE_URL_DEFAULT;
+    if (/^https?:$/.test(location.protocol)) base = location.origin + location.pathname;
+    return base + "?" + params.toString();
+  }
+
+  function syncUrl() {
+    try { window.history.replaceState(null, "", shareUrl()); } catch (e) { /* file:// 등 */ }
+  }
+
+  let urlSyncTimer = 0;
+  function scheduleUrlSync() {
+    clearTimeout(urlSyncTimer);
+    urlSyncTimer = setTimeout(syncUrl, 500);
+  }
+
+  function readUrlConditions() {
+    let params;
+    try { params = new URLSearchParams(location.search); } catch (e) { return null; }
+    if (!URL_KEYS.some((k) => params.has(k))) return null;
+    const platform = PLATFORMS[params.get("tab")] ? params.get("tab") : state.platform;
+    const mode = (MODES[platform] || []).some((m) => m.id === params.get("mode"))
+      ? params.get("mode") : DEFAULT_MODE[platform];
+    return {
+      platform: platform,
+      mode: mode,
+      region: ["all", "kr", "global"].includes(params.get("region")) ? params.get("region") : "all",
+      days: params.has("days") && [7, 30, 90, 0].includes(Number(params.get("days"))) ? Number(params.get("days")) : state.days,
+      limit: params.has("limit") && [10, 20, 30, 50].includes(Number(params.get("limit"))) ? Number(params.get("limit")) : state.limit,
+      enrich: state.enrich,
+      keywords: params.has("q") ? parseKeywords(params.get("q"), mode) : []
+    };
+  }
+
+  function cacheNoteText() {
+    const at = state.lastMeta && state.lastMeta.at ? new Date(state.lastMeta.at) : null;
+    if (!at || !Number.isFinite(at.getTime())) return "저장된 검색 결과";
+    const mins = Math.max(0, Math.round((Date.now() - at.getTime()) / 60000));
+    if (mins < 60) return "방금 전 검색 결과 (저장됨)";
+    if (mins < 60 * 24) return Math.floor(mins / 60) + "시간 전 검색 결과 (저장됨)";
+    return at.toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) + " 검색 결과 (저장됨)";
+  }
+
+  /* 첫 실행: URL 조건을 먼저 적용하고, 같은 조건의 캐시가 있으면 복원한다.
+     URL 조건이 없으면 마지막 검색 조건·결과를 그대로 되살린다. */
+  function initFromUrlAndCache() {
+    const form = readUrlConditions();
+    if (form) applyConditions(form);
+    const cache = readLastResult();
+    const restored = !!(cache && (!form || sameConditions(conditionOf(readForm()), cache.form)));
+    if (restored) {
+      if (!form) applyConditions(cache.form);
+      state.results = cache.items;
+      state.source = "live";
+      state.cached = true;
+      state.lastMeta = { actor: cache.actor, at: cache.at, form: cache.form, cached: true };
+    }
+    if (form && !restored) {
+      toast("링크의 조건을 불러왔어요. '레퍼런스 찾기'를 누르면 검색해요");
+    }
+    return restored;
   }
 
   /* ============================================================
@@ -1237,17 +1411,21 @@
     return { items, usedActor, warning };
   }
 
+  /* 팔로워가 빈 작성자를 '조회수 높은 영상' 순서로 최대 ENRICH_MAX명 보강한다.
+     (앞쪽 12계정만 채우면 뒤쪽 고조회수 영상의 배수가 비어 필터에서 조용히 빠졌다.) */
   async function enrichInstagramFollowers(items, key, signal, onProgress) {
+    const viewOf = (it) => (it.views === null || it.views === undefined ? -1 : Number(it.views));
+    const ranked = items.slice().sort((a, b) => viewOf(b) - viewOf(a));
     const owners = [];
     const seen = new Set();
-    items.forEach((it) => {
+    ranked.forEach((it) => {
       if (it.followers !== null && it.followers !== undefined) return;
       const a = String(it.author || "").replace(/^@/, "");
       if (!a || seen.has(a.toLowerCase())) return;
       seen.add(a.toLowerCase());
       owners.push(a);
     });
-    const targets = owners.slice(0, 12);
+    const targets = owners.slice(0, ENRICH_MAX);
     if (!targets.length) return items;
 
     const collected = [];
@@ -1284,7 +1462,7 @@
     if (el.loadingText) el.loadingText.textContent = text;
   }
 
-  function showLoading(title, text) {
+  function showLoading(title, text, live) {
     state.loading = true;
     if (el.loadingPanel) el.loadingPanel.hidden = false;
     if (el.emptyState) el.emptyState.hidden = true;
@@ -1292,8 +1470,13 @@
     if (el.tableWrap) el.tableWrap.hidden = true;
     if (el.resultsCards) el.resultsCards.hidden = true;
     if (el.resultsFoot) el.resultsFoot.hidden = true;
+    if (el.cachePill) el.cachePill.hidden = true;
+    if (el.unknownRatioPill) el.unknownRatioPill.hidden = true;
     if (el.loadingTitle) el.loadingTitle.textContent = title;
     setLoadingText(text);
+    // 중지 안내는 실제 Apify 작업이 걸린 검색에서만 (예시는 과금 없음)
+    if (el.cancelNote) el.cancelNote.hidden = !live;
+    if (el.cancelBtn) el.cancelBtn.hidden = !live;
     if (el.searchBtn) el.searchBtn.disabled = true;
     if (el.demoBtn) el.demoBtn.disabled = true;
     startElapsed();
@@ -1362,7 +1545,8 @@
     }
 
     clearStatus();
-    showLoading("레퍼런스를 모으는 중…", form.platform === "reels" ? "릴스를 수집하고 있어요. 보통 20~60초 걸려요." : "Apify에서 데이터를 가져오고 있어요. 보통 20~60초 걸려요.");
+    syncUrl();
+    showLoading("레퍼런스를 모으는 중…", form.platform === "reels" ? "릴스를 수집하고 있어요. 보통 20~60초 걸려요." : "Apify에서 데이터를 가져오고 있어요. 보통 20~60초 걸려요.", true);
     setLoadingText("수집기: " + est.actor.replace("~", "/") + " · 예상 " + money(est.total));
 
     const controller = new AbortController();
@@ -1373,12 +1557,15 @@
       items = filterByDays(items, form.days);
       state.results = items;
       state.source = "live";
+      state.cached = false;
       state.lastMeta = {
         actor: res.usedActor,
         warning: res.warning,
         at: new Date().toISOString(),
         form: form
       };
+      saveLastResult(form, items);
+      syncUrl();
       hideLoading();
       applyView();
       addHistory(form, items.length, "live");
@@ -1390,7 +1577,8 @@
       refreshCredit({ quiet: true });
     } catch (err) {
       if (err && (err.name === "AbortError" || controller.signal.aborted)) {
-        setStatus("info", "검색을 중지했어요", "다시 찾으려면 같은 조건으로 검색 버튼을 눌러 주세요.");
+        setStatus("info", "검색을 중지했어요",
+          "다시 찾으려면 같은 조건으로 검색 버튼을 눌러 주세요. 화면 대기만 멈췄고, Apify에서 이미 시작된 작업은 소액 과금될 수 있어요.");
       } else {
         handleSearchError(err);
       }
@@ -1432,11 +1620,12 @@
     if (ev) ev.preventDefault();
     if (state.loading) return;
     clearStatus();
-    showLoading("예시 레퍼런스를 불러오는 중…", "키 없이도 정렬·필터·복사·CSV를 써볼 수 있어요. (저장·원본 열기는 실시간 검색에서만)");
+    showLoading("예시 레퍼런스를 불러오는 중…", "키 없이도 정렬·필터·복사·CSV를 써볼 수 있어요. (저장·원본 열기는 실시간 검색에서만)", false);
     await new Promise((r) => setTimeout(r, 380));
     const form = readForm();
     state.results = demoItems(state.platform);
     state.source = "demo";
+    state.cached = false;
     state.lastMeta = { actor: "demo", at: new Date().toISOString(), form: form };
     hideLoading();
     applyView();
@@ -1449,6 +1638,9 @@
      ============================================================ */
   function applyView() {
     let items = state.results.slice();
+    if (state.excludeSmall) {
+      items = items.filter((it) => !isSmallSample(it));
+    }
     if (state.minRatio > 0) {
       items = items.filter((it) => it.ratio !== null && it.ratio >= state.minRatio);
     }
@@ -1473,12 +1665,17 @@
     updateEstimate();
   }
 
+  function unknownRatioCount() {
+    return state.results.filter((it) => it.ratio === null || it.ratio === undefined).length;
+  }
+
   function renderResults() {
     const items = state.view;
     const hasAny = state.results.length > 0;
+    const filtered = state.minRatio > 0 || state.excludeSmall;
     if (el.resultCount) {
       const total = state.results.length;
-      el.resultCount.textContent = state.minRatio > 0
+      el.resultCount.textContent = filtered
         ? items.length + " / " + total + "개"
         : total + "개";
     }
@@ -1487,10 +1684,35 @@
       el.sourcePill.textContent = state.source === "demo" ? "예시 데이터" : "Apify 실시간";
       el.sourcePill.classList.toggle("is-live", state.source === "live");
     }
+    // 저장된(캐시) 결과 안내 — 새로고침해도 크레딧이 날아가지 않았다는 표시
+    if (el.cachePill) {
+      const showCache = !!state.cached && state.source === "live" && hasAny;
+      el.cachePill.hidden = !showCache;
+      if (showCache) {
+        el.cachePill.textContent = cacheNoteText();
+        el.cachePill.title = "이 브라우저에 저장된 마지막 실제 검색 결과예요. 새로고침해도 유지되고, 다시 검색하면 새로 받아요.";
+      }
+    }
+    // 팔로워를 확인하지 못해 배수가 ‘—’인 항목 수 (배율 필터에서 빠짐)
+    if (el.unknownRatioPill) {
+      const unknown = hasAny ? unknownRatioCount() : 0;
+      el.unknownRatioPill.hidden = unknown === 0;
+      el.unknownRatioPill.textContent = "배수 미확인 " + unknown + "개";
+      el.unknownRatioPill.title = "팔로워를 확인하지 못해 배수가 ‘—’인 항목이에요. 배율 필터에서는 빠집니다." +
+        (state.platform === "reels" ? " 팔로워 수까지 확인하기를 켜면 채워져요." : "");
+    }
     const filteredOut = hasAny && !items.length;
     if (el.emptyState) el.emptyState.hidden = hasAny;
     if (el.filterEmpty) el.filterEmpty.hidden = !filteredOut;
     if (el.filterEmptyCount) el.filterEmptyCount.textContent = String(state.results.length);
+    if (el.filterEmptyCountSmall) el.filterEmptyCountSmall.textContent = String(state.results.length);
+    if (el.filterEmptyTitle) {
+      el.filterEmptyTitle.textContent = state.minRatio > 0
+        ? "이 배율에는 걸리는 레퍼런스가 없어요."
+        : "소표본을 빼면 남는 레퍼런스가 없어요.";
+    }
+    if (el.filterEmptyRatio) el.filterEmptyRatio.hidden = !(state.minRatio > 0);
+    if (el.filterEmptySmall) el.filterEmptySmall.hidden = !state.excludeSmall;
     if (el.tableWrap) el.tableWrap.hidden = !items.length;
     if (el.resultsCards) el.resultsCards.hidden = !items.length;
 
@@ -1506,8 +1728,13 @@
       } else if (state.source === "live" && state.lastMeta) {
         parts.push(state.lastMeta.actor.replace("~", "/"));
         if (state.lastMeta.at) parts.push(new Date(state.lastMeta.at).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }));
+        if (state.cached) parts.push("저장된 결과");
       }
       if (state.minRatio > 0) parts.push("최소 " + state.minRatio + "배 필터 적용");
+      if (state.excludeSmall) parts.push("소표본(조회 3,000 미만) 제외");
+      if (state.minRatio > 0 && unknownRatioCount() > 0) {
+        parts.push("배수 미확인 " + unknownRatioCount() + "개는 배율 필터에서 빠져요");
+      }
       if (items.length !== state.results.length) parts.push("전체 " + state.results.length + "개 중 " + items.length + "개");
       el.resultsFoot.textContent = parts.join(" · ");
       el.resultsFoot.hidden = !parts.length || !hasAny;
@@ -1724,6 +1951,10 @@
     const arch = archiveItems();
     const keptArch = arch.filter((a) => a && a.item && !a.item.isDemo && !a.item.demo);
     if (keptArch.length !== arch.length) ls.set(STORE.archive, keptArch);
+    const cache = ls.get(STORE.lastResult, null);
+    if (cache && Array.isArray(cache.items) && cache.items.some((it) => it && (it.isDemo || it.demo))) {
+      ls.del(STORE.lastResult);
+    }
   }
 
   function renderHistory() {
@@ -1736,7 +1967,7 @@
       const modeLabel = (MODES[h.platform] || []).find((m) => m.id === h.mode) ? (MODES[h.platform].find((m) => m.id === h.mode).label) : h.mode;
       const when = new Date(h.at);
       const kwText = (h.keywords || []).join(", ") || (h.source === "demo" ? "예시 둘러보기" : "(검색어 없음)");
-      return '<li><div class="history-item">' +
+      return '<li><div class="history-item" data-hist="run" data-id="' + esc(h.id) + '">' +
         '<span class="plat-chip" aria-hidden="true"><svg><use href="#' + plat.icon + '"></use></svg></span>' +
         '<div class="history-main">' +
           "<b>" + esc(kwText) + "</b>" +
@@ -1745,7 +1976,7 @@
             (h.source === "demo" ? " · 예시" : "") + " · " + (h.count || 0) + "개</span>" +
         "</div>" +
         '<div class="history-actions">' +
-          '<button class="act-btn" type="button" data-hist="run" data-id="' + esc(h.id) + '" data-tip="다시 찾기" aria-label="다시 찾기"><svg><use href="#i-refresh"></use></svg></button>' +
+          '<button class="act-btn" type="button" data-hist="run" data-id="' + esc(h.id) + '" data-tip="조건만 불러오기" aria-label="검색 조건만 불러오기 (검색은 레퍼런스 찾기로)"><svg><use href="#i-refresh"></use></svg></button>' +
           '<button class="act-btn" type="button" data-hist="del" data-id="' + esc(h.id) + '" data-tip="삭제" aria-label="검색 기록 삭제"><svg><use href="#i-close"></use></svg></button>' +
         "</div></div></li>";
     }).join("");
@@ -1755,24 +1986,27 @@
     return days === 0 ? "전체 기간" : days + "일";
   }
 
-  async function restoreHistory(id) {
+  /* 검색 기록 클릭 = 조건만 복원. 여기서 유료 검색을 자동 실행하지 않는다. */
+  function restoreHistory(id) {
     const h = historyItems().find((x) => x.id === id);
     if (!h) return;
-    state.platform = h.platform;
-    state.mode = (MODES[h.platform] || []).some((m) => m.id === h.mode) ? h.mode : DEFAULT_MODE[h.platform];
-    state.region = h.region || "all";
-    state.days = [7, 30, 90, 0].includes(h.days) ? h.days : 30;
-    state.limit = [10, 20, 30, 50].includes(h.limit) ? h.limit : 20;
-    state.enrich = h.enrich !== false;
     state.minRatio = 0;
-    if (el.keywords) el.keywords.value = (h.keywords || []).join(", ");
-    renderModes();
-    syncControls();
-    if (h.source === "demo") {
-      await onDemo();
-    } else {
-      onSearch();
-    }
+    state.excludeSmall = false;
+    applyConditions({
+      platform: h.platform,
+      mode: h.mode,
+      region: h.region,
+      days: h.days,
+      limit: h.limit,
+      keywords: h.keywords || [],
+      enrich: h.enrich !== false
+    });
+    applyView();
+    savePrefs();
+    syncUrl();
+    clearStatus();
+    focusSearchStart();
+    toast("조건을 불러왔어요. '레퍼런스 찾기'를 누르면 검색해요");
   }
 
   function archiveItems() {
@@ -2040,6 +2274,7 @@
         $$("#presetRow .preset-chip").forEach((b) => b.classList.toggle("is-active", b === btn));
         updateKeywordMeta();
         updateEstimate();
+        syncUrl();
         toast(preset.label + " 추천 검색어를 채웠어요.");
       });
     }
@@ -2051,6 +2286,7 @@
         state.region = btn.dataset.region;
         syncControls();
         savePrefs();
+        syncUrl();
       });
     }
 
@@ -2062,6 +2298,7 @@
         renderModes();
         syncControls();
         savePrefs();
+        syncUrl();
       });
     }
 
@@ -2072,6 +2309,7 @@
         state.days = Number(btn.dataset.days);
         syncControls();
         savePrefs();
+        syncUrl();
       });
     }
 
@@ -2082,6 +2320,7 @@
         state.limit = Number(btn.dataset.limit);
         syncControls();
         savePrefs();
+        syncUrl();
       });
     }
 
@@ -2093,6 +2332,29 @@
         syncControls();
         applyView();
         savePrefs();
+      });
+    }
+
+    if (el.smallSampleToggle) {
+      el.smallSampleToggle.addEventListener("click", () => {
+        state.excludeSmall = !state.excludeSmall;
+        syncControls();
+        applyView();
+        savePrefs();
+        toast(state.excludeSmall ? "조회수 3,000 미만 소표본을 숨겼어요." : "소표본도 다시 보여드려요.");
+      });
+    }
+
+    if (el.shareBtn) {
+      el.shareBtn.addEventListener("click", async () => {
+        const url = shareUrl();
+        const ok = await copyText(url);
+        if (ok) {
+          syncUrl();
+          toast("조건이 담긴 링크를 복사했어요. 받은 사람은 그 조건으로 바로 열려요.");
+        } else {
+          toast("링크를 복사하지 못했어요: " + url);
+        }
       });
     }
 
@@ -2108,6 +2370,7 @@
       el.keywords.addEventListener("input", () => {
         updateKeywordMeta();
         updateEstimate();
+        scheduleUrlSync();
       });
       el.keywords.addEventListener("keydown", (ev) => {
         if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") onSearch();
@@ -2136,6 +2399,7 @@
     if (el.resetFilterBtn) {
       el.resetFilterBtn.addEventListener("click", () => {
         state.minRatio = 0;
+        state.excludeSmall = false;
         syncControls();
         applyView();
         savePrefs();
@@ -2147,7 +2411,9 @@
 
     if (el.cancelBtn) {
       el.cancelBtn.addEventListener("click", () => {
-        if (state.abort) state.abort.abort();
+        if (!state.abort) return;
+        state.abort.abort();
+        toast("화면 대기를 멈췄어요. Apify에서 이미 시작된 작업은 소액 과금될 수 있어요.");
       });
     }
 
@@ -2164,15 +2430,17 @@
 
     if (el.historyList) {
       el.historyList.addEventListener("click", (ev) => {
-        const btn = ev.target.closest("[data-hist]");
-        if (!btn) return;
-        if (btn.dataset.hist === "run") restoreHistory(btn.dataset.id);
-        if (btn.dataset.hist === "del") {
-          const list = historyItems().filter((h) => h.id !== btn.dataset.id);
+        const del = ev.target.closest("[data-hist='del']");
+        if (del) {
+          const list = historyItems().filter((h) => h.id !== del.dataset.id);
           ls.set(STORE.history, list);
           renderHistory();
           toast("검색 기록을 지웠어요.");
+          return;
         }
+        // 항목 본문을 눌러도 조건만 불러온다 (검색 자동 실행 없음)
+        const run = ev.target.closest("[data-hist='run']");
+        if (run) restoreHistory(run.dataset.id);
       });
     }
 
@@ -2275,12 +2543,14 @@
     state.results = [];
     state.view = [];
     state.source = null;
+    state.cached = false;
     state.lastMeta = null;
     state.minRatio = 0;
     renderModes();
     syncControls();
     renderResults();
     savePrefs();
+    syncUrl();
     clearStatus();
   }
 
@@ -2297,6 +2567,9 @@
     syncControls();
     renderHistory();
     renderArchive();
+    // URL 조건 → 마지막 실제 검색 결과 캐시 복원 (유료 호출 없음)
+    initFromUrlAndCache();
+    applyView();
     renderResults();
     updateKeyUI();
     if (el.year) el.year.textContent = String(new Date().getFullYear());
