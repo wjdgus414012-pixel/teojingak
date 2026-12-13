@@ -87,6 +87,8 @@
 
   const DAY = 86400000;
   const RUN_TIMEOUT_SEC = 180;
+  /* 조회수가 이보다 적으면 만뷰당 댓글은 소표본으로 보고 강조하지 않는다. */
+  const SMALL_SAMPLE_VIEWS = 3000;
 
   /* ============================================================
      유틸
@@ -362,7 +364,8 @@
   function cacheDom() {
     const ids = [
       "themeToggle", "openKeyBtn", "keyBtnLabel", "keyDot", "themeColor",
-      "platformTabs", "platformHint", "presetRow", "regionGroup", "modeGroup",
+      "platformTabs", "platformHint", "presetRow", "regionGroup", "regionNote",
+      "keywordWarn", "modeGroup",
       "periodGroup", "limitGroup", "keywords", "keywordMeta", "keywordHelp",
       "keywordClear", "enrichField", "enrichToggle", "costBadge", "searchBtn",
       "demoBtn", "searchForm", "costEstimate", "maxItemsValue", "keywordCountValue",
@@ -431,6 +434,11 @@
     if (el.keyDot) el.keyDot.classList.toggle("is-on", has);
     if (el.keyBtnLabel) el.keyBtnLabel.textContent = has ? "키 연결됨" : "API 키";
     if (el.openKeyBtn) el.openKeyBtn.setAttribute("aria-label", has ? "API 키 관리 (연결됨)" : "API 키 설정");
+    // 저장된 키가 없으면 '저장된 키 삭제'는 의미가 없어 숨긴다.
+    if (el.keyDeleteBtn) {
+      el.keyDeleteBtn.hidden = !has;
+      el.keyDeleteBtn.disabled = !has;
+    }
     if (!has) {
       setCreditState("empty");
     }
@@ -472,7 +480,18 @@
       btn.setAttribute("aria-selected", String(on));
       btn.tabIndex = on ? 0 : -1;
     });
-    setActive(el.regionGroup, ".seg-btn", "data-region", state.region);
+    // 지역은 스레드에서만 쓰인다. 릴스·유튜브는 액터에 지역 필터가 없다.
+    const regionOn = state.platform === "threads";
+    if (el.regionGroup) {
+      el.regionGroup.classList.toggle("is-disabled", !regionOn);
+      el.regionGroup.setAttribute("aria-disabled", String(!regionOn));
+      $$(".seg-btn", el.regionGroup).forEach((btn) => {
+        btn.disabled = !regionOn;
+        btn.setAttribute("aria-disabled", String(!regionOn));
+      });
+    }
+    setActive(el.regionGroup, ".seg-btn", "data-region", regionOn ? state.region : "all");
+    if (el.regionNote) el.regionNote.hidden = regionOn;
     setActive(el.modeGroup, ".seg-btn", "data-mode", state.mode);
     setActive(el.periodGroup, ".seg-btn", "data-days", state.days);
     setActive(el.limitGroup, ".seg-btn", "data-limit", state.limit);
@@ -519,6 +538,7 @@
   }
 
   function updateKeywordMeta() {
+    updateKeywordWarning();
     const list = parseKeywords(el.keywords ? el.keywords.value : state.keywords.join(","));
     const tooMany = list.length > 5;
     if (el.keywordMeta) {
@@ -534,20 +554,90 @@
     if (el.keywordClear) el.keywordClear.hidden = !(el.keywords && el.keywords.value.length);
   }
 
+  /* 검색어는 모든 모드에서 쉼표(,)·줄바꿈(\n)으로만 나눈다.
+     (예전에는 해시태그·계정 모드에서 공백까지 잘라 "AI 자동화"가 2개로 세어져
+      검색어 수·예상 비용이 부풀었다.) */
+  function splitKeywordInput(raw) {
+    return String(raw || "")
+      .split(/[,，、\n\r]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function normalizeKeywordToken(piece) {
+    const s = String(piece || "").trim();
+    if (!s) return "";
+    if (state.mode === "hashtag") {
+      // 앞 # 과 내부 공백만 정리해 하나의 태그로 다룬다.
+      return s.replace(/[#＃]/g, " ").replace(/\s+/g, "");
+    }
+    if (isAccountMode()) {
+      // 계정은 쉼표/줄바꿈 단위로 @ 만 제거한다. (공백이 남으면 인라인 경고로 안내)
+      return s.replace(/^[@＠]+/, "").trim();
+    }
+    return s.replace(/^[#@＠]+/, "").replace(/\s+/g, " ").trim();
+  }
+
   function parseKeywords(raw) {
     const out = [];
-    const splitter = state.mode === "hashtag" || isAccountMode() ? /[,\n\s]+/ : /[,\n]/;
-    String(raw || "")
-      .split(splitter)
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .forEach((s) => {
-        let v = s.replace(/^#+/, "").replace(/^@+/, "").trim();
-        if (!v) return;
-        const key = v.toLowerCase();
-        if (!out.some((o) => o.toLowerCase() === key)) out.push(v);
-      });
+    splitKeywordInput(raw).forEach((piece) => {
+      const v = normalizeKeywordToken(piece);
+      if (!v) return;
+      const key = v.toLowerCase();
+      if (!out.some((o) => o.toLowerCase() === key)) out.push(v);
+    });
     return out.slice(0, 5);
+  }
+
+  /* 지금 입력창 내용이 고른 방식·플랫폼과 어긋날 때 부드러운 인라인 안내 (없으면 null) */
+  function keywordWarning() {
+    const raw = el.keywords ? el.keywords.value : "";
+    const pieces = splitKeywordInput(raw);
+    if (!pieces.length) return null;
+
+    if (isAccountMode()) {
+      const spaced = pieces.map(normalizeKeywordToken).filter((k) => /\s/.test(k));
+      if (spaced.length) {
+        return {
+          kind: "warn",
+          text: "계정 아이디(@handle)를 입력해 주세요. \"" + spaced[0] + "\"는 키워드 문구예요. 여러 개는 쉼표(,)로 구분해 주세요."
+        };
+      }
+      return null;
+    }
+
+    if (pieces.some((p) => /^[@＠]/.test(p))) {
+      if (state.mode === "hashtag") {
+        return { kind: "warn", text: "해시태그 검색에는 @ 없이 태그만 넣어 주세요. 예: 자취방인테리어" };
+      }
+      const m = currentMode();
+      return {
+        kind: "warn",
+        text: PLATFORMS[state.platform].short + " " + (m ? m.label : "키워드") +
+          " 검색은 키워드 기준이에요. 계정 아이디(@handle)는 '계정' 방식에서 검색해요."
+      };
+    }
+
+    if (state.mode === "hashtag" && /\s/.test(raw)) {
+      return { kind: "info", text: "해시태그는 공백을 붙여 하나의 태그로 처리해요. (" + parseKeywords(raw).length + "개)" };
+    }
+    return null;
+  }
+
+  function updateKeywordWarning() {
+    if (!el.keywordWarn) return;
+    const w = keywordWarning();
+    // 안내 배지가 뜨면 같은 내용의 기본 도움말은 접어 둔다.
+    if (el.keywordHelp) el.keywordHelp.hidden = !!w;
+    if (!w) {
+      el.keywordWarn.hidden = true;
+      el.keywordWarn.textContent = "";
+      el.keywordWarn.className = "keyword-warn";
+      return;
+    }
+    el.keywordWarn.className = "keyword-warn " + (w.kind === "info" ? "is-info" : "is-warn");
+    el.keywordWarn.textContent = w.text;
+    el.keywordWarn.hidden = false;
   }
 
   function readForm() {
@@ -864,7 +954,7 @@
 
     const raw = platform === "reels" ? reels : platform === "youtube" ? youtube : threads;
     return raw.map((r) => {
-      const item = Object.assign({}, r, { key: r.url, demo: true, keyword: "" });
+      const item = Object.assign({}, r, { key: r.url, demo: true, isDemo: true, keyword: "" });
       return finishItem(item);
     });
   }
@@ -1247,6 +1337,12 @@
       if (el.keywords) el.keywords.focus();
       return;
     }
+    if (isAccountMode() && form.keywords.some((k) => /\s/.test(k))) {
+      setStatus("error", "계정 아이디를 확인해 주세요",
+        "\"" + form.keywords.find((k) => /\s/.test(k)) + "\"에 공백이 있어요. 아이디는 @handle 하나로, 여러 개는 쉼표(,)로 구분해 주세요.");
+      if (el.keywords) el.keywords.focus();
+      return;
+    }
     if (!getKey()) {
       openKeyModal("실시간 수집에는 Apify API 키가 필요해요. 키 없이 예시로 먼저 둘러볼 수도 있어요.");
       return;
@@ -1336,7 +1432,7 @@
     if (ev) ev.preventDefault();
     if (state.loading) return;
     clearStatus();
-    showLoading("예시 레퍼런스를 불러오는 중…", "키 없이도 정렬·필터·복사·보관함·CSV를 모두 써볼 수 있어요.");
+    showLoading("예시 레퍼런스를 불러오는 중…", "키 없이도 정렬·필터·복사·CSV를 써볼 수 있어요. (저장·원본 열기는 실시간 검색에서만)");
     await new Promise((r) => setTimeout(r, 380));
     const form = readForm();
     state.results = demoItems(state.platform);
@@ -1344,7 +1440,7 @@
     state.lastMeta = { actor: "demo", at: new Date().toISOString(), form: form };
     hideLoading();
     applyView();
-    addHistory(form, state.results.length, "demo");
+    // 예시는 검색 기록에 남기지 않는다 (기록·보관함 오염 방지)
     if (el.resultsSection) el.resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
@@ -1406,6 +1502,7 @@
       const parts = [];
       if (state.source === "demo") {
         parts.push("예시 데이터예요. 실제 게시물·수치가 아닙니다.");
+        parts.push("저장·원본 열기는 실시간 검색에서만 돼요");
       } else if (state.source === "live" && state.lastMeta) {
         parts.push(state.lastMeta.actor.replace("~", "/"));
         if (state.lastMeta.at) parts.push(new Date(state.lastMeta.at).toLocaleTimeString("ko-KR", { hour: "2-digit", minute: "2-digit" }));
@@ -1427,6 +1524,20 @@
     }
     const r = fmtRatio(item.ratio);
     return '<span class="ratio-badge" title="조회수 ÷ 팔로워"><small>×</small>' + esc(r) + "</span>";
+  }
+
+  /* 조회수 3,000 미만은 소표본 — 만뷰당 댓글이 커 보여도 강조하지 않는다. */
+  function isSmallSample(item) {
+    return item.views !== null && item.views !== undefined && item.views < SMALL_SAMPLE_VIEWS;
+  }
+
+  function commentRateHTML(item) {
+    const has = item.commentRate !== null && item.commentRate !== undefined;
+    const small = has && isSmallSample(item);
+    const hot = has && !small && item.commentRate >= 20;
+    const cls = "comment-rate" + (hot ? " hot" : "") + (small ? " is-small" : "");
+    const tip = small ? "소표본: 조회수 3,000 미만이라 만뷰당 댓글이 과장될 수 있어요" : (hot ? "반응이 많은 편이에요 (댓글 ÷ 조회수 × 10,000)" : "");
+    return '<span class="' + cls + '"' + (tip ? ' title="' + esc(tip) + '"' : "") + ">" + esc(fmtCommentRate(item.commentRate)) + "</span>";
   }
 
   function thumbHTML(item) {
@@ -1472,7 +1583,7 @@
       '<td class="num"><span class="num-main">' + esc(fmtCount(item.views)) + "</span></td>" +
       '<td class="num"><span class="num-main">' + esc(fmtCount(item.likes)) + "</span></td>" +
       '<td class="num"><span class="num-main">' + esc(fmtCount(item.comments)) + "</span></td>" +
-      '<td class="num"><span class="comment-rate' + (item.commentRate !== null && item.commentRate >= 20 ? " hot" : "") + '">' + esc(fmtCommentRate(item.commentRate)) + "</span></td>" +
+      '<td class="num">' + commentRateHTML(item) + "</td>" +
       '<td class="num date-cell">' + esc(fmtDuration(item.duration)) + "</td>" +
       '<td class="num date-cell" title="' + esc(absDate(item.postedAt)) + '">' + esc(relDate(item.postedAt)) + "</td>" +
       '<td><div class="row-actions">' +
@@ -1495,7 +1606,7 @@
         "<div><dt>조회수</dt><dd>" + esc(fmtCount(item.views)) + "</dd></div>" +
         "<div><dt>좋아요</dt><dd>" + esc(fmtCount(item.likes)) + "</dd></div>" +
         "<div><dt>댓글</dt><dd>" + esc(fmtCount(item.comments)) + "</dd></div>" +
-        "<div><dt>만뷰당 댓글</dt><dd>" + esc(fmtCommentRate(item.commentRate)) + "</dd></div>" +
+        "<div><dt>만뷰당 댓글</dt><dd>" + commentRateHTML(item) + "</dd></div>" +
       "</dl>" +
       (captionBody(item) ? '<p class="caption-line">' + esc(captionBody(item)) + "</p>" : "") +
       '<div class="ref-card-foot">' +
@@ -1505,10 +1616,17 @@
   }
 
   function actionButtons(item, saved, url) {
+    const demo = !!item.isDemo;
+    const lockTip = "예시 데이터는 저장·원본 열기가 안 돼요";
+    const openBtn = demo
+      ? '<button class="act-btn is-locked" type="button" data-act="demo-block" data-key="' + esc(item.key) + '" data-tip="' + lockTip + '" aria-label="예시 데이터 - 원본 열기 불가" title="' + lockTip + '" aria-disabled="true"><svg><use href="#i-open"></use></svg></button>'
+      : (url ? '<a class="act-btn" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" data-tip="원본 열기" aria-label="원본 열기"><svg><use href="#i-open"></use></svg></a>' : "");
+    const saveBtn = demo
+      ? '<button class="act-btn is-locked" type="button" data-act="demo-block" data-key="' + esc(item.key) + '" data-tip="' + lockTip + '" aria-label="예시 데이터 - 보관함 저장 불가" title="' + lockTip + '" aria-disabled="true"><svg><use href="#i-bookmark"></use></svg></button>'
+      : '<button class="act-btn' + (saved ? " is-saved" : "") + '" type="button" data-act="save" data-key="' + esc(item.key) + '" data-tip="' + (saved ? "보관함에서 빼기" : "보관함에 저장") + '" aria-label="' + (saved ? "보관함에서 빼기" : "보관함에 저장") + '" aria-pressed="' + saved + '"><svg><use href="#' + (saved ? "i-bookmark-fill" : "i-bookmark") + '"></use></svg></button>';
     return '<button class="act-btn" type="button" data-act="copy-hook" data-key="' + esc(item.key) + '" data-tip="훅 복사" aria-label="첫 줄 훅 복사"><svg><use href="#i-copy"></use></svg></button>' +
       '<button class="act-btn" type="button" data-act="copy-summary" data-key="' + esc(item.key) + '" data-tip="요약 복사" aria-label="요약 복사"><svg><use href="#i-clipboard"></use></svg></button>' +
-      (url ? '<a class="act-btn" href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" data-tip="원본 열기" aria-label="원본 열기"><svg><use href="#i-open"></use></svg></a>' : "") +
-      '<button class="act-btn' + (saved ? " is-saved" : "") + '" type="button" data-act="save" data-key="' + esc(item.key) + '" data-tip="' + (saved ? "보관함에서 빼기" : "보관함에 저장") + '" aria-label="' + (saved ? "보관함에서 빼기" : "보관함에 저장") + '" aria-pressed="' + saved + '"><svg><use href="#' + (saved ? "i-bookmark-fill" : "i-bookmark") + '"></use></svg></button>';
+      openBtn + saveBtn;
   }
 
   function decorateThumbs() {
@@ -1547,8 +1665,16 @@
   }
 
   async function handleAction(act, key) {
+    if (act === "demo-block") {
+      toast("예시 데이터는 저장·원본 열기가 안 돼요");
+      return;
+    }
     const item = findItem(key);
     if (!item) return;
+    if (item.isDemo && act === "save") {
+      toast("예시 데이터는 저장·원본 열기가 안 돼요");
+      return;
+    }
     if (act === "copy-hook") {
       const ok = await copyText(item.hook || item.caption || "");
       toast(ok ? "첫 줄 훅을 복사했어요." : "복사하지 못했어요. 길게 눌러 직접 복사해 주세요.");
@@ -1588,6 +1714,16 @@
   function historyItems() {
     const list = ls.get(STORE.history, []);
     return Array.isArray(list) ? list : [];
+  }
+
+  /* 예전 버전에서 "예시 보기"가 남긴 기록·보관함을 한 번 정리한다. */
+  function purgeDemoEntries() {
+    const hist = historyItems();
+    const keptHist = hist.filter((h) => h && h.source !== "demo");
+    if (keptHist.length !== hist.length) ls.set(STORE.history, keptHist);
+    const arch = archiveItems();
+    const keptArch = arch.filter((a) => a && a.item && !a.item.isDemo && !a.item.demo);
+    if (keptArch.length !== arch.length) ls.set(STORE.archive, keptArch);
   }
 
   function renderHistory() {
@@ -1649,6 +1785,7 @@
   }
 
   function toggleArchive(item) {
+    if (item.isDemo) { toast("예시 데이터는 저장·원본 열기가 안 돼요"); return; }
     const list = archiveItems();
     const idx = list.findIndex((a) => a.item && a.item.key === item.key);
     if (idx >= 0) {
@@ -1766,6 +1903,10 @@
       el.keyToggleReveal.innerHTML = '<svg><use href="#i-eye"></use></svg>';
     }
     setKeyStatus(current ? "success" : "", current ? "키가 저장되어 있어요. 연결 테스트로 확인해 보세요." : "");
+    if (el.keyDeleteBtn) {
+      el.keyDeleteBtn.hidden = !current;
+      el.keyDeleteBtn.disabled = !current;
+    }
     if (el.threadsActorInput) el.threadsActorInput.value = ls.get(STORE.threadsActor, "") || "";
     if (el.keyHelp) el.keyHelp.open = !current;
     if (message) setKeyStatus("", message);
@@ -1906,7 +2047,7 @@
     if (el.regionGroup) {
       el.regionGroup.addEventListener("click", (ev) => {
         const btn = ev.target.closest("[data-region]");
-        if (!btn) return;
+        if (!btn || btn.disabled) return;
         state.region = btn.dataset.region;
         syncControls();
         savePrefs();
@@ -2149,6 +2290,7 @@
   function init() {
     cacheDom();
     initTheme();
+    purgeDemoEntries();
     renderPresets();
     renderModes();
     bindEvents();
