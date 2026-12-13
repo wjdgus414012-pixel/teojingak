@@ -90,10 +90,16 @@
   const RUN_TIMEOUT_SEC = 180;
   /* 조회수가 이보다 적으면 만뷰당 댓글은 소표본으로 보고 강조하지 않는다. */
   const SMALL_SAMPLE_VIEWS = 3000;
-  /* 팔로워 보강은 조회수 높은 순 상위 N명까지만 (뒤쪽 고조회수 영상이 조용히 빠지지 않게) */
-  const ENRICH_MAX = 12;
+  /* 팔로워 보강은 조회수 높은 순 상위 N명까지만 (뒤쪽 고조회수 영상이 조용히 빠지지 않게)
+     12 = 절약, 20 = 기본, 0 = 결과에 나온 계정 전체 */
+  const ENRICH_MAX_DEFAULT = 20;
+  const ENRICH_CHOICES = [12, 20, 0];
   /* 마지막 실제 검색 결과 localStorage 보관 한도 */
   const CACHE_MAX_ITEMS = 200;
+  /* 검색 기록에 함께 남기는 경량 스냅숏 — 항목당 캡션 길이와 전체 용량 상한 */
+  const SNAPSHOT_CAPTION_MAX = 220;
+  const HISTORY_MAX = 12;
+  const HISTORY_BUDGET_BYTES = 2.5 * 1024 * 1024;
   /* 조건 공유 URL 파라미터 (API 키는 절대 넣지 않는다) */
   const URL_KEYS = ["tab", "mode", "q", "days", "limit", "region"];
   const SHARE_URL_DEFAULT = "https://teojingak.vercel.app/";
@@ -334,7 +340,8 @@
     sort: "ratio",
     minRatio: 0,
     excludeSmall: false,
-    enrich: true
+    enrich: true,
+    enrichMax: ENRICH_MAX_DEFAULT
   };
 
   const savedPrefs = ls.get(STORE.prefs, {}) || {};
@@ -347,6 +354,7 @@
     minRatio: [0, 3, 5, 10, 20, 50].includes(Number(savedPrefs.minRatio)) ? Number(savedPrefs.minRatio) : 0,
     excludeSmall: savedPrefs.excludeSmall === true,
     enrich: savedPrefs.enrich !== false,
+    enrichMax: ENRICH_CHOICES.includes(Number(savedPrefs.enrichMax)) ? Number(savedPrefs.enrichMax) : ENRICH_MAX_DEFAULT,
     mode: "",
     keywords: [],
     results: [],
@@ -364,7 +372,8 @@
     ls.set(STORE.prefs, {
       platform: state.platform, mode: state.mode, region: state.region,
       days: state.days, limit: state.limit, sort: state.sort,
-      minRatio: state.minRatio, excludeSmall: state.excludeSmall, enrich: state.enrich
+      minRatio: state.minRatio, excludeSmall: state.excludeSmall, enrich: state.enrich,
+      enrichMax: state.enrichMax
     });
   }
 
@@ -378,7 +387,8 @@
       "platformTabs", "platformHint", "presetRow", "regionGroup", "regionNote",
       "keywordWarn", "modeGroup",
       "periodGroup", "limitGroup", "keywords", "keywordMeta", "keywordHelp",
-      "keywordClear", "enrichField", "enrichToggle", "costBadge", "searchBtn",
+      "keywordClear", "enrichField", "enrichToggle", "enrichMaxField", "enrichMaxGroup",
+      "enrichMaxNote", "costBadge", "searchBtn",
       "demoBtn", "searchForm", "costEstimate", "maxItemsValue", "keywordCountValue",
       "scopeValue", "periodValue",
       "unitPriceValue", "actorLabel", "usageModePill", "creditBar", "creditValue",
@@ -386,6 +396,7 @@
       "statusText", "statusAction", "statusClose", "resultsSection", "resultCount",
       "sourcePill", "sortSelect", "minRatioGroup", "csvBtn", "emptyState",
       "cachePill", "unknownRatioPill", "smallSampleToggle", "shareBtn",
+      "shareWrap", "shareMenu", "shareCopyHint",
       "emptyDemoBtn", "loadingPanel", "loadingTitle", "loadingText", "cancelBtn",
       "cancelNote",
       "tableWrap", "resultsTable", "resultsBody", "resultsCards", "resultsFoot",
@@ -531,6 +542,11 @@
     if (el.enrichField) {
       const show = state.platform === "reels" && !isAccountMode();
       el.enrichField.hidden = !show;
+      // 체크를 풀면 인원 선택도 접어 둔다 (비용 예상이 줄어드는 게 보이게)
+      if (el.enrichMaxField) {
+        el.enrichMaxField.hidden = !(show && !!state.enrich);
+        setActive(el.enrichMaxGroup, ".seg-btn", "data-enrich-max", state.enrichMax);
+      }
     }
 
     if (el.keywordHelp) {
@@ -668,7 +684,8 @@
       keywords,
       days: state.days,
       limit: state.limit,
-      enrich: !!(el.enrichToggle && el.enrichToggle.checked)
+      enrich: !!(el.enrichToggle && el.enrichToggle.checked),
+      enrichMax: state.enrichMax
     };
   }
 
@@ -691,16 +708,27 @@
     return 0.0023;
   }
 
+  function enrichChoice(form) {
+    const raw = form && form.enrichMax;
+    return ENRICH_CHOICES.includes(Number(raw)) ? Number(raw) : ENRICH_MAX_DEFAULT;
+  }
+
+  function enrichLabel(max) {
+    return max === 0 ? "전체" : max + "명";
+  }
+
   function estimate(form) {
     const actor = actorFor(form);
     const price = priceFor(form, actor);
     const kwCount = form.keywords.length;
     const maxItems = form.limit * kwCount;
-    const enrichCount = form.platform === "reels" && form.mode !== "account" && form.enrich
-      ? Math.min(ENRICH_MAX, maxItems) : 0;
+    const canEnrich = form.platform === "reels" && form.mode !== "account" && !!form.enrich;
+    const enrichMax = enrichChoice(form);
+    // '전체'는 결과에 나올 수 있는 계정 수(= 최대 수집 수)를 상한으로 보수적으로 계산한다.
+    const enrichCount = canEnrich ? (enrichMax === 0 ? maxItems : Math.min(enrichMax, maxItems)) : 0;
     const enrichCost = enrichCount * 0.0015;
     const total = maxItems * price + enrichCost;
-    return { actor, price, kwCount, maxItems, enrichCount, enrichCost, total };
+    return { actor, price, kwCount, maxItems, canEnrich, enrichMax, enrichCount, enrichCost, total };
   }
 
   function money(v) {
@@ -719,8 +747,16 @@
       if (!form.keywords.length) {
         el.costBadge.textContent = "검색어를 넣으면 예상 비용을 계산해요";
       } else {
-        el.costBadge.innerHTML = "예상 <b>" + money(est.total) + "</b> · 최대 " + est.maxItems + "개";
+        el.costBadge.innerHTML = "예상 <b>" + money(est.total) + "</b> · 최대 " + est.maxItems + "개" +
+          (est.canEnrich && est.enrichCount ? " · 팔로워 " + enrichLabel(est.enrichMax) : "");
       }
+    }
+    if (el.enrichMaxNote) {
+      el.enrichMaxNote.textContent = !form.keywords.length
+        ? "검색어를 넣으면 예상 추가 비용을 계산해요."
+        : (est.enrichMax === 0
+          ? "조회수 높은 순으로 결과의 계정 전부(최대 " + est.enrichCount + "명)를 다시 조회해요. (추가 약 " + money(est.enrichCost) + ")"
+          : "조회수 높은 순 상위 " + est.enrichMax + "명 계정을 다시 조회해요. (추가 약 " + money(est.enrichCost) + ")");
     }
     if (el.costEstimate) el.costEstimate.textContent = money(est.total);
     if (el.scopeValue) {
@@ -746,7 +782,9 @@
       const fallbackOwner = THREADS_FALLBACK.split("~")[0];
       if (owner !== fallbackOwner) label += " → " + fallbackOwner;
     }
-    if (form.platform === "reels" && form.mode !== "account" && form.enrich) label += " + 팔로워 확인";
+    if (form.platform === "reels" && form.mode !== "account" && form.enrich) {
+      label += " + 팔로워 확인 (" + enrichLabel(enrichChoice(form)) + ")";
+    }
     el.actorLabel.textContent = label;
     el.actorLabel.title = label;
   }
@@ -857,6 +895,139 @@
   function scheduleUrlSync() {
     clearTimeout(urlSyncTimer);
     urlSyncTimer = setTimeout(syncUrl, 500);
+  }
+
+  /* ============================================================
+     결과 텍스트 · 공유 메뉴
+     ============================================================ */
+  let shareMenuOpen = false;
+
+  /* 지금 보이는 결과를 만든 검색 조건 (복원된 기록·캐시면 그 때 조건) */
+  function shareForm() {
+    const meta = state.lastMeta;
+    if (meta && meta.form && PLATFORMS[meta.form.platform]) return meta.form;
+    return readForm();
+  }
+
+  function shareAt() {
+    const at = state.lastMeta && state.lastMeta.at ? new Date(state.lastMeta.at) : null;
+    return at && Number.isFinite(at.getTime()) ? at : new Date();
+  }
+
+  function shareDateText(d) {
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + ". " + (d.getMonth() + 1) + ". " + d.getDate() + ". " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
+  function shareFileStamp(d) {
+    const p = (n) => String(n).padStart(2, "0");
+    return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes());
+  }
+
+  /* 결과 목록 → 붙여넣기용 텍스트 (지금 정렬·필터가 적용된 state.view 기준) */
+  function resultText(items) {
+    const list = items || state.view || [];
+    const form = shareForm();
+    const plat = PLATFORMS[form.platform] || PLATFORMS[state.platform];
+    const modeObj = (MODES[form.platform] || []).find((m) => m.id === form.mode);
+    const head = ["[터진각] " + plat.label];
+    const kws = (form.keywords || []).filter(Boolean);
+    let modeKw = modeObj ? modeObj.label : form.mode;
+    if (kws.length) modeKw += ' "' + kws.join(", ") + '"';
+    head.push(modeKw);
+    head.push(periodLabel(Number(form.days)));
+    head.push(list.length + "건");
+    let title = head.join(" · ") + " (" + shareDateText(shareAt()) + ")";
+    if (state.source === "demo" || list.some((it) => it.isDemo)) title += " (예시 데이터)";
+    else if (state.cached) title += " · 저장된 결과";
+
+    const lines = [title];
+    list.forEach((item, i) => {
+      const ratio = item.ratio === null || item.ratio === undefined ? "미확인" : fmtRatio(item.ratio) + "x";
+      const views = item.views === null || item.views === undefined ? "미확인" : fmtCount(item.views);
+      const followers = item.followers === null || item.followers === undefined ? "미확인" : fmtCount(item.followers);
+      const rate = item.commentRate === null || item.commentRate === undefined ? "미확인" : fmtCommentRate(item.commentRate);
+      lines.push(
+        (i + 1) + ". @" + (item.author || "unknown") +
+        " · 배수 " + ratio +
+        " · 조회 " + views +
+        " · 팔로워 " + followers +
+        " (만뷰당 댓글 " + rate + ")"
+      );
+      lines.push('   훅: "' + (item.hook || "(캡션 없음)") + '"');
+      // 예시 데이터의 가짜 주소는 붙여넣은 사람을 위해 뺀다.
+      if (!item.isDemo && item.url) lines.push("   링크: " + item.url);
+    });
+    return lines.join("\n");
+  }
+
+  function syncShareMenu() {
+    if (!el.shareMenu) return;
+    const n = (state.view || []).length;
+    if (el.shareCopyHint) {
+      el.shareCopyHint.textContent = n
+        ? "지금 목록 " + n + "건을 붙여넣기용 텍스트로"
+        : "먼저 검색하면 목록을 복사할 수 있어요";
+    }
+    $$("[data-share]", el.shareMenu).forEach((btn) => {
+      btn.classList.toggle("is-empty", n === 0);
+      btn.setAttribute("aria-disabled", String(n === 0));
+    });
+  }
+
+  function openShareMenu() {
+    if (!el.shareMenu || !el.shareBtn) return;
+    syncShareMenu();
+    el.shareMenu.hidden = false;
+    el.shareBtn.setAttribute("aria-expanded", "true");
+    shareMenuOpen = true;
+    const first = $("[data-share]", el.shareMenu);
+    if (first) {
+      try { first.focus({ preventScroll: true }); } catch (e) { first.focus(); }
+    }
+  }
+
+  function closeShareMenu(restoreFocus) {
+    if (!el.shareMenu || !el.shareBtn || el.shareMenu.hidden) return false;
+    el.shareMenu.hidden = true;
+    el.shareBtn.setAttribute("aria-expanded", "false");
+    shareMenuOpen = false;
+    if (restoreFocus) el.shareBtn.focus();
+    return true;
+  }
+
+  function toggleShareMenu() {
+    if (shareMenuOpen) closeShareMenu(true);
+    else openShareMenu();
+  }
+
+  async function runShareAction(kind) {
+    closeShareMenu(true);
+    if (!(state.view || []).length) {
+      toast("복사할 결과가 없어요. 먼저 검색해 보세요.");
+      return;
+    }
+    if (kind === "copy-text") {
+      const ok = await copyText(resultText());
+      toast(ok
+        ? "결과 " + state.view.length + "건을 텍스트로 복사했어요."
+        : "복사하지 못했어요. '.txt 파일 다운로드'를 써 보세요.");
+    } else if (kind === "download-txt") {
+      const text = resultText();
+      const name = "teojingak-" + shareFileStamp(shareAt()) + ".txt";
+      // 윈도우 메모장에서 한글이 깨지지 않게 BOM을 붙인다.
+      downloadFile(name, "\uFEFF" + text, "text/plain;charset=utf-8");
+      toast("텍스트 파일을 내려받았어요. (" + state.view.length + "건)");
+    } else if (kind === "copy-link") {
+      const url = shareUrl();
+      const ok = await copyText(url);
+      if (ok) {
+        syncUrl();
+        toast("조건이 담긴 링크를 복사했어요. 받은 사람은 그 조건으로 바로 열려요.");
+      } else {
+        toast("링크를 복사하지 못했어요: " + url);
+      }
+    }
   }
 
   function readUrlConditions() {
@@ -1327,7 +1498,7 @@
           try {
             items = await enrichInstagramFollowers(items, key, signal, (done, total) => {
               setLoadingText("팔로워 수 확인 중… (" + done + "/" + total + " 계정)");
-            });
+            }, enrichChoice(form));
           } catch (e) {
             if (e && e.name === "AbortError") throw e;
             warning = "팔로워 수 보강은 실패했어요. 배수는 계정 모드에서 확인할 수 있어요.";
@@ -1411,9 +1582,10 @@
     return { items, usedActor, warning };
   }
 
-  /* 팔로워가 빈 작성자를 '조회수 높은 영상' 순서로 최대 ENRICH_MAX명 보강한다.
-     (앞쪽 12계정만 채우면 뒤쪽 고조회수 영상의 배수가 비어 필터에서 조용히 빠졌다.) */
-  async function enrichInstagramFollowers(items, key, signal, onProgress) {
+  /* 팔로워가 빈 작성자를 '조회수 높은 영상' 순서로 최대 maxCount명 보강한다.
+     maxCount가 0이면 결과에 나온 계정 전부를 조회한다.
+     (앞쪽 N계정만 채우면 뒤쪽 고조회수 영상의 배수가 비어 필터에서 조용히 빠졌다.) */
+  async function enrichInstagramFollowers(items, key, signal, onProgress, maxCount) {
     const viewOf = (it) => (it.views === null || it.views === undefined ? -1 : Number(it.views));
     const ranked = items.slice().sort((a, b) => viewOf(b) - viewOf(a));
     const owners = [];
@@ -1425,7 +1597,8 @@
       seen.add(a.toLowerCase());
       owners.push(a);
     });
-    const targets = owners.slice(0, ENRICH_MAX);
+    const cap = Number.isFinite(Number(maxCount)) ? Number(maxCount) : ENRICH_MAX_DEFAULT;
+    const targets = cap > 0 ? owners.slice(0, cap) : owners;
     if (!targets.length) return items;
 
     const collected = [];
@@ -1568,7 +1741,7 @@
       syncUrl();
       hideLoading();
       applyView();
-      addHistory(form, items.length, "live");
+      addHistory(form, items.length, "live", items);
       if (!items.length) {
         setStatus("info", "조건에 맞는 결과가 없어요", "기간을 늘리거나 검색어를 바꿔 보세요. (배수 필터를 '전체'로 두면 더 많이 보여요.)");
       } else if (res.warning) {
@@ -1916,7 +2089,64 @@
   /* ============================================================
      기록 · 보관함 · CSV
      ============================================================ */
-  function addHistory(form, count, source) {
+  /* 기록마다 남기는 경량 스냅숏 — 표시에 쓰는 필드만 추리고 캡션은 220자까지.
+     API 키·폼 원본은 절대 넣지 않는다. */
+  function snapshotItem(item) {
+    const out = {
+      id: item.id ? String(item.id) : "",
+      platform: item.platform,
+      author: item.author || "",
+      followers: item.followers === undefined ? null : item.followers,
+      views: item.views === undefined ? null : item.views,
+      likes: item.likes === undefined ? null : item.likes,
+      comments: item.comments === undefined ? null : item.comments,
+      duration: item.duration === undefined ? null : item.duration,
+      postedAt: item.postedAt || null,
+      url: item.url || "",
+      caption: String(item.caption || "").slice(0, SNAPSHOT_CAPTION_MAX),
+      keyword: item.keyword || ""
+    };
+    if (item.thumb && String(item.thumb).length < 300) out.thumb = item.thumb;
+    return out;
+  }
+
+  function historyBytes(list) {
+    try { return JSON.stringify(list).length * 2; } catch (e) { return Infinity; }
+  }
+
+  /* 가장 오래된 기록의 결과 스냅숏만 비우고 조건은 남긴다 (결과 만료). */
+  function expireOldestSnapshot(list) {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const h = list[i];
+      if (h && Array.isArray(h.items) && h.items.length) {
+        h.items = null;
+        h.expired = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /* 용량 상한·QuotaExceededError에서도 기존 기록을 날리지 않고 저장한다. */
+  function saveHistory(list) {
+    const arr = list.slice(0, HISTORY_MAX).map((h) => Object.assign({}, h));
+    while (arr.length && historyBytes(arr) > HISTORY_BUDGET_BYTES && expireOldestSnapshot(arr)) {
+      /* 오래된 스냅숏을 비우고 다시 계산한다 */
+    }
+    let ok = ls.set(STORE.history, arr);
+    while (!ok && expireOldestSnapshot(arr)) ok = ls.set(STORE.history, arr);
+    if (!ok) {
+      // 스냅숏을 다 비워도 안 되면 조건 기록만이라도 남긴다.
+      const bare = arr.map((h) => Object.assign({}, h, {
+        items: null,
+        expired: Array.isArray(h.items) && h.items.length ? true : h.expired
+      }));
+      ok = ls.set(STORE.history, bare);
+    }
+    return ok;
+  }
+
+  function addHistory(form, count, source, items) {
     const list = historyItems();
     const entry = {
       id: uid(),
@@ -1928,13 +2158,19 @@
       days: form.days,
       limit: form.limit,
       enrich: form.enrich,
+      enrichMax: enrichChoice(form),
       count: count,
       source: source
     };
+    // 실제 결과만 스냅숏으로 남긴다 (예시 데이터는 addHistory 호출 자체가 없다).
+    if (Array.isArray(items) && items.length) {
+      entry.items = items.map(snapshotItem);
+      entry.expired = false;
+    }
     const key = form.platform + "|" + form.mode + "|" + form.keywords.join(",") + "|" + form.days + "|" + form.limit + "|" + source;
     const filtered = list.filter((h) => (h.platform + "|" + h.mode + "|" + (h.keywords || []).join(",") + "|" + h.days + "|" + h.limit + "|" + h.source) !== key);
     filtered.unshift(entry);
-    ls.set(STORE.history, filtered.slice(0, 12));
+    saveHistory(filtered);
     renderHistory();
   }
 
@@ -1967,13 +2203,20 @@
       const modeLabel = (MODES[h.platform] || []).find((m) => m.id === h.mode) ? (MODES[h.platform].find((m) => m.id === h.mode).label) : h.mode;
       const when = new Date(h.at);
       const kwText = (h.keywords || []).join(", ") || (h.source === "demo" ? "예시 둘러보기" : "(검색어 없음)");
-      return '<li><div class="history-item" data-hist="run" data-id="' + esc(h.id) + '">' +
+      const hasSnap = Array.isArray(h.items) && h.items.length > 0;
+      const badge = hasSnap
+        ? '<em class="hist-badge is-saved" title="클릭하면 그 때 결과를 크레딧 0원으로 불러와요">결과 저장됨</em>'
+        : (h.expired ? '<em class="hist-badge is-expired" title="저장 공간이 차서 결과는 비웠어요. 클릭하면 조건만 불러와요">결과 만료</em>' : "");
+      const tip = hasSnap
+        ? "그 때 검색 결과를 그대로 불러와요 (크레딧 0원)"
+        : "조건만 불러와요. 검색은 '레퍼런스 찾기'로 실행해요";
+      return '<li><div class="history-item" data-hist="run" data-id="' + esc(h.id) + '" title="' + esc(tip) + '">' +
         '<span class="plat-chip" aria-hidden="true"><svg><use href="#' + plat.icon + '"></use></svg></span>' +
         '<div class="history-main">' +
           "<b>" + esc(kwText) + "</b>" +
           "<span>" + esc(plat.short) + " · " + esc(modeLabel) + " · " + esc(periodLabel(h.days)) + " · " +
             esc(Number.isFinite(when.getTime()) ? when.toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "") +
-            (h.source === "demo" ? " · 예시" : "") + " · " + (h.count || 0) + "개</span>" +
+            (h.source === "demo" ? " · 예시" : "") + " · " + (h.count || 0) + "개" + (badge ? " " + badge : "") + "</span>" +
         "</div>" +
         '<div class="history-actions">' +
           '<button class="act-btn" type="button" data-hist="run" data-id="' + esc(h.id) + '" data-tip="조건만 불러오기" aria-label="검색 조건만 불러오기 (검색은 레퍼런스 찾기로)"><svg><use href="#i-refresh"></use></svg></button>' +
@@ -1986,10 +2229,12 @@
     return days === 0 ? "전체 기간" : days + "일";
   }
 
-  /* 검색 기록 클릭 = 조건만 복원. 여기서 유료 검색을 자동 실행하지 않는다. */
+  /* 검색 기록 클릭 — 결과 스냅숏이 있으면 크레딧 0원으로 그 때 결과까지 복원하고,
+     없거나 만료된 기록은 조건만 채운다. 여기서 유료 검색을 자동 실행하지 않는다. */
   function restoreHistory(id) {
     const h = historyItems().find((x) => x.id === id);
     if (!h) return;
+    const prevPlatform = state.platform;
     state.minRatio = 0;
     state.excludeSmall = false;
     applyConditions({
@@ -2001,6 +2246,32 @@
       keywords: h.keywords || [],
       enrich: h.enrich !== false
     });
+
+    const snap = Array.isArray(h.items)
+      ? dedupe(h.items.map((it) => finishItem(Object.assign({}, it))).filter(Boolean))
+      : [];
+    if (snap.length) {
+      state.results = snap;
+      state.source = "live";
+      state.cached = true;
+      state.lastMeta = { actor: h.actor || "", at: h.at, form: conditionOf(readForm()), cached: true, fromHistory: true };
+      applyView();
+      savePrefs();
+      syncUrl();
+      clearStatus();
+      if (el.resultsSection) el.resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      toast("이전 검색 결과를 불러왔어요 (크레딧 0원)");
+      return;
+    }
+
+    // 스냅숏이 없거나 만료 — 조건만 복원한다. 플랫폼이 바뀌면 이전 플랫폼 결과는 지운다.
+    if (state.platform !== prevPlatform) {
+      state.results = [];
+      state.view = [];
+      state.source = null;
+      state.cached = false;
+      state.lastMeta = null;
+    }
     applyView();
     savePrefs();
     syncUrl();
@@ -2346,17 +2617,39 @@
     }
 
     if (el.shareBtn) {
-      el.shareBtn.addEventListener("click", async () => {
-        const url = shareUrl();
-        const ok = await copyText(url);
-        if (ok) {
-          syncUrl();
-          toast("조건이 담긴 링크를 복사했어요. 받은 사람은 그 조건으로 바로 열려요.");
-        } else {
-          toast("링크를 복사하지 못했어요: " + url);
-        }
+      el.shareBtn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        toggleShareMenu();
       });
     }
+
+    if (el.shareMenu) {
+      el.shareMenu.addEventListener("click", (ev) => {
+        const opt = ev.target.closest("[data-share]");
+        if (!opt) return;
+        ev.preventDefault();
+        runShareAction(opt.dataset.share);
+      });
+      el.shareMenu.addEventListener("keydown", (ev) => {
+        if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) return;
+        const opts = $$("[data-share]", el.shareMenu);
+        const idx = opts.indexOf(document.activeElement);
+        if (idx < 0) return;
+        ev.preventDefault();
+        let next = idx;
+        if (ev.key === "ArrowDown") next = (idx + 1) % opts.length;
+        if (ev.key === "ArrowUp") next = (idx - 1 + opts.length) % opts.length;
+        if (ev.key === "Home") next = 0;
+        if (ev.key === "End") next = opts.length - 1;
+        opts[next].focus();
+      });
+    }
+
+    document.addEventListener("pointerdown", (ev) => {
+      if (!shareMenuOpen) return;
+      if (el.shareWrap && el.shareWrap.contains(ev.target)) return;
+      closeShareMenu(false);
+    });
 
     if (el.sortSelect) {
       el.sortSelect.addEventListener("change", () => {
@@ -2389,9 +2682,22 @@
     if (el.enrichToggle) {
       el.enrichToggle.addEventListener("change", () => {
         state.enrich = el.enrichToggle.checked;
-        updateEstimate();
-        updateActorLabel();
+        syncControls();
         savePrefs();
+      });
+    }
+
+    if (el.enrichMaxGroup) {
+      el.enrichMaxGroup.addEventListener("click", (ev) => {
+        const btn = ev.target.closest("[data-enrich-max]");
+        if (!btn || btn.disabled) return;
+        const val = Number(btn.dataset.enrichMax);
+        if (!ENRICH_CHOICES.includes(val)) return;
+        state.enrichMax = val;
+        syncControls();
+        savePrefs();
+        toast(val === 0 ? "팔로워는 결과에 나온 계정 전부까지 확인해요. (비용이 가장 큼)"
+          : "팔로워는 조회수 높은 순 상위 " + val + "명까지 확인해요.");
       });
     }
 
@@ -2517,6 +2823,9 @@
     }
 
     document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && shareMenuOpen) {
+        closeShareMenu(true);
+      }
       if (ev.key === "Escape" && el.keyModal && !el.keyModal.hidden) {
         closeKeyModal();
       }
