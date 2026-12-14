@@ -945,7 +945,9 @@ html[data-theme="dark"] .platform-tab:hover { background: rgba(255, 255, 255, .0
   .usage-panel { padding: 18px; }
   .usage-rows { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
   .credit-block { margin-top: 14px; padding-top: 0; }
-  .bottom-grid { grid-template-columns: 1fr; }
+  /* 1단으로 접히면 기록·보관함 항목의 긴 검색어가 열 폭을 밀어내 화면 밖으로 삐져나간다 */
+  .bottom-grid { grid-template-columns: minmax(0, 1fr); }
+  .list-panel { min-width: 0; }
   .content-cell { max-width: none; }
 }
 
@@ -1013,6 +1015,8 @@ html[data-theme="dark"] .platform-tab:hover { background: rgba(255, 255, 255, .0
   .results-tools .btn-quiet { padding: 7px 9px; }
   .usage-rows { grid-template-columns: 1fr; }
   .usage-rows > div { padding: 6px 0; }
+  /* 1단에서는 수집기 이름 + 팔로워 확인 문구가 잘리지 않게 줄바꿈 허용 */
+  .usage-rows .actor-label { max-width: 72%; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; }
   .metric-grid { grid-template-columns: repeat(4, 1fr); gap: 2px; }
   .metric-grid dd { font-size: 11px; }
   .min-btn { padding: 5px 6px; font-size: 10.5px; }
